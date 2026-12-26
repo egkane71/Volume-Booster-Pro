@@ -1,4 +1,11 @@
 import asyncio
+import cmath
+import math
+import re
+import urllib.parse
+import urllib.request
+import warnings
+import winreg
 import atexit
 import ctypes
 from ctypes import cast, POINTER, wintypes
@@ -9,7 +16,7 @@ import sys
 import threading
 import time
 import tkinter as tk
-from tkinter import messagebox
+from tkinter import filedialog, messagebox
 import customtkinter as ctk
 import comtypes
 from comtypes import CLSCTX_ALL
@@ -31,14 +38,16 @@ except ImportError:
     HAS_WINRT = False
 
 
-APP_VERSION = "1.3.4"
-APP_TITLE = "Volume Booster Pro — Spatial & Studio DSP"
+APP_VERSION = "1.3.7"
+APP_TITLE = "Volume Booster Pro"
 MUTEX_NAME = "Global\\VolumeBoosterPro_SingleInstance_Mutex"
 WINDOW_FIND_TITLE = "Volume Booster Pro"
 
 
-ctk.set_appearance_mode("dark")
+ctk.set_appearance_mode("light")
 ctk.set_default_color_theme("blue")
+for _widget in ("CTkButton", "CTkFrame", "CTkOptionMenu", "CTkEntry"):
+    ctk.ThemeManager.theme[_widget]["corner_radius"] = 3
 
 
 def get_bundled_asset_path(filename):
@@ -178,99 +187,121 @@ def bring_existing_instance_to_front():
     user32.EnumWindows(EnumWindowsProc(callback), 0)
 
 
-class CircularGauge(ctk.CTkCanvas):
-    """Multi-ring visual indicator for Output Level, Bass, and Spatial Width."""
+class Fader(ctk.CTkCanvas):
+    """Scaled fader with a rectangular cap. Drop-in for the CTkSlider calls used here."""
 
-    def __init__(self, master, size=134, **kwargs):
-        super().__init__(
-            master,
-            width=size,
-            height=size,
-            bg="#1a1a1a",
-            highlightthickness=0,
-            **kwargs,
-        )
-        self.size = size
-        self.draw_gauge(100, 0, 100, False)
+    def __init__(self, master, from_, to, command=None, orientation="horizontal",
+                 height=14, number_of_steps=None, progress_color="#2f6690", **_):
+        self.k = ctk.ScalingTracker.get_widget_scaling(master)
+        self.vertical = orientation == "vertical"
+        node = master
+        while node is not None and getattr(node, "_fg_color", "transparent") == "transparent":
+            node = node.master
+        bg = getattr(node, "_fg_color", "#e4e5e2")
+        if isinstance(bg, (tuple, list)):
+            bg = bg[0]
+        super().__init__(master, bg=bg, highlightthickness=0, takefocus=1,
+                         width=int((34 if self.vertical else 200) * self.k),
+                         height=int((height if self.vertical else 24) * self.k))
+        self.lo, self.hi, self.command = from_, to, command
+        self.step = (to - from_) / (number_of_steps or (to - from_))
+        self.value, self.color, self.state = from_, progress_color, "normal"
+        self.bind("<Configure>", lambda _e: self._draw())
+        self.bind("<Button-1>", self._drag)
+        self.bind("<B1-Motion>", self._drag)
+        for key, d in (("<Up>", 1), ("<Right>", 1), ("<Down>", -1), ("<Left>", -1)):
+            self.bind(key, lambda _e, d=d: self._user(self.value + d * self.step))
+        self.bind("<FocusIn>", lambda _e: self._draw(True))
+        self.bind("<FocusOut>", lambda _e: self._draw(False))
+
+    def get(self):
+        return self.value
+
+    def set(self, value):
+        self.value = max(self.lo, min(self.hi, value))
+        self._draw()
+
+    def configure(self, cnf=None, **kw):
+        self.state = kw.pop("state", self.state)
+        self.color = kw.pop("progress_color", self.color)
+        if cnf or kw:
+            super().configure(cnf, **kw)
+        self._draw()
+
+    def _user(self, value):
+        if self.state == "disabled":
+            return
+        value = self.lo + round((value - self.lo) / self.step) * self.step
+        self.set(value)
+        if self.command:
+            self.command(self.value)
+
+    def _drag(self, e):
+        self.focus_set()
+        pad = 9 * self.k
+        if self.vertical:
+            r = (self.winfo_height() - pad - e.y) / max(1, self.winfo_height() - 2 * pad)
+        else:
+            r = (e.x - pad) / max(1, self.winfo_width() - 2 * pad)
+        self._user(self.lo + r * (self.hi - self.lo))
+
+    def _draw(self, focus=None):
+        if not hasattr(self, "value"):
+            return
+        self.delete("all")
+        k, pad = self.k, 9 * self.k
+        w, h = self.winfo_width(), self.winfo_height()
+        if w < 2:
+            return
+        focus = self.focus_get() == self if focus is None else focus
+        ratio = (self.value - self.lo) / (self.hi - self.lo)
+        length = (h if self.vertical else w) - 2 * pad
+        cross = (w if self.vertical else h) / 2
+
+        def box(along, across, da, dc, **opts):
+            x0, y0, x1, y1 = along - da, across - dc, along + da, across + dc
+            if self.vertical:
+                x0, y0, x1, y1 = y0, h - x1, y1, h - x0
+            self.create_rectangle(x0, y0, x1, y1, **opts)
+
+        for n in range(11):
+            box(pad + length * n / 10, cross, 0.5, (10 if n % 5 == 0 else 7) * k, width=0, fill="#8b8f8c")
+        box(pad + length / 2, cross, length / 2, 2 * k, width=0, fill="#17191a")
+        cap = "#8b8f8c" if self.state == "disabled" else "#26292c"
+        pos = pad + length * ratio
+        box(pos, cross, 7 * k, 10 * k, fill=cap, outline=self.color if focus else "#0c0d0e", width=2 if focus else 1)
+        box(pos, cross, 1, 8 * k, width=0, fill="#f1f2ef")
+
+
+class CircularGauge(ctk.CTkCanvas):
+    """Horizontal output meter, 0-300%. (Name kept so existing calls still work.)"""
+
+    def __init__(self, master, size=130, **kwargs):
+        super().__init__(master, width=420, height=92, bg="#17191a", highlightthickness=0, **kwargs)
+        self.state = (100, 0, 100, False)
+        self.bind("<Configure>", lambda _e: self.draw_gauge(*self.state))
 
     def draw_gauge(self, percentage, bass_pct=0, width_pct=100, bypassed=False):
+        self.state = (percentage, bass_pct, width_pct, bypassed)
         self.delete("all")
-        pad = 14
-        x0, y0 = pad, pad
-        x1, y1 = self.size - pad, self.size - pad
-
-        self.create_oval(x0, y0, x1, y1, outline="#2d2d2d", width=11)
-
-        if bypassed:
-            arc_color = "#6b7280"
-        elif percentage == 0:
-            arc_color = "#ef4444"
-        elif percentage <= 100:
-            arc_color = "#3b8ed0"
-        elif percentage <= 200:
-            arc_color = "#f59e0b"
-        else:
-            arc_color = "#ef4444"
-
-        ratio = max(0.0, min(1.0, percentage / 300.0))
-        if ratio > 0:
-            self.create_arc(
-                x0,
-                y0,
-                x1,
-                y1,
-                start=90,
-                extent=-359.9 * ratio,
-                style=tk.ARC,
-                outline=arc_color,
-                width=11,
-            )
-
-        in_pad = 26
-        ix0, iy0 = in_pad, in_pad
-        ix1, iy1 = self.size - in_pad, self.size - in_pad
-        self.create_oval(ix0, iy0, ix1, iy1, outline="#242424", width=5)
-
-        if bass_pct > 0 and percentage > 0 and not bypassed:
-            bass_ratio = max(0.0, min(1.0, bass_pct / 150.0))
-            bass_col = "#ec4899" if bass_pct > 100 else "#a855f7"
-            self.create_arc(
-                ix0,
-                iy0,
-                ix1,
-                iy1,
-                start=90,
-                extent=-359.9 * bass_ratio,
-                style=tk.ARC,
-                outline=bass_col,
-                width=5,
-            )
-
-        if width_pct > 100 and percentage > 0 and not bypassed:
-            self.create_oval(
-                4, 4, self.size - 4, self.size - 4, outline="#06b6d4", width=2
-            )
-
-        cx, cy = self.size / 2, self.size / 2
-        if bypassed:
-            main_txt = "BYPASS"
-            sub_txt = "RAW AUDIO (A/B)"
-            sub_col = "#9ca3af"
-        elif percentage == 0:
-            main_txt = "MUTED"
-            sub_txt = "OUTPUT LEVEL"
-            sub_col = "#9ca3af"
-        else:
-            main_txt = f"{int(percentage)}%"
-            sub_txt = f"W {int(width_pct)}% | B {int(bass_pct)}%"
-            sub_col = "#22d3ee" if width_pct > 100 else "#9ca3af"
-
-        self.create_text(
-            cx, cy - 10, text=main_txt, fill="#ffffff", font=("Segoe UI", 17, "bold")
-        )
-        self.create_text(
-            cx, cy + 13, text=sub_txt, fill=sub_col, font=("Segoe UI", 8, "bold")
-        )
+        w = self.winfo_width() if self.winfo_width() > 1 else 420
+        h = self.winfo_height() if self.winfo_height() > 1 else 92
+        main = "Bypassed" if bypassed else "Muted" if percentage == 0 else f"{int(percentage)}%"
+        detail = "Unprocessed audio" if bypassed else f"Width {int(width_pct)}%   Bass {int(bass_pct)}%"
+        self.create_text(12, h * 0.28, text=main, anchor="w", fill="#f1f2ef", font=("Segoe UI Light", 24))
+        self.create_text(w - 12, h * 0.32, text=detail, anchor="e", fill="#9a9fa3", font=("Segoe UI", 9))
+        count, gap = 60, 2
+        seg = (w - 24) / count
+        for i in range(count):
+            level = (i + 1) * 300 / count
+            lit = not bypassed and level <= percentage
+            color = "#c8553d" if level > 200 else "#e0a83c" if level > 100 else "#8fc0a9"
+            x = 12 + i * seg
+            self.create_rectangle(x, h * 0.52, x + seg - gap, h * 0.72, width=0, fill=color if lit else "#34383b")
+        for mark in (0, 100, 200, 300):
+            x = 12 + (w - 24) * mark / 300
+            anchor = "w" if mark == 0 else "e" if mark == 300 else "center"
+            self.create_text(x, h * 0.86, text=str(mark), anchor=anchor, fill="#9a9fa3", font=("Consolas", 8))
 
 
 class VolumeBoosterProApp(ctk.CTk):
@@ -279,9 +310,9 @@ class VolumeBoosterProApp(ctk.CTk):
         comtypes.CoInitialize()
 
         self.title(f"{APP_TITLE} (v{APP_VERSION})")
-        self.geometry("480x975")
+        self.geometry("920x760")
         self.resizable(False, False)
-        self.configure(fg_color="#121212")
+        self.configure(fg_color="#c9cbc8")
 
         # Apply custom speaker window/taskbar icon after CTk finishes mapping
         self._apply_custom_window_icon()
@@ -413,8 +444,8 @@ class VolumeBoosterProApp(ctk.CTk):
         """Verifies Equalizer APO is installed and config.txt includes apo_live.txt directly."""
         if not os.path.isdir(self.apo_dir):
             self.status_label.configure(
-                text="⚠️ Equalizer APO not detected — click '⚙ APO' or install APO",
-                text_color="#f59e0b",
+                text="Equalizer APO not detected — click Setup or install APO",
+                text_color="#945d00",
             )
             return
 
@@ -453,11 +484,11 @@ class VolumeBoosterProApp(ctk.CTk):
 
         img = Image.new("RGBA", (64, 64), (0, 0, 0, 0))
         draw = ImageDraw.Draw(img)
-        draw.ellipse((2, 2, 62, 62), fill="#121212", outline="#06b6d4", width=4)
+        draw.ellipse((2, 2, 62, 62), fill="#1c1d1f", outline="#5b93bd", width=4)
         bars = [
-            (18, 28, 24, 46, "#3b8ed0"),
-            (29, 18, 35, 46, "#f59e0b"),
-            (40, 24, 46, 46, "#a855f7"),
+            (18, 28, 24, 46, "#3f7cac"),
+            (29, 18, 35, 46, "#d9a441"),
+            (40, 24, 46, 46, "#5b93bd"),
         ]
         for x0, y0, x1, y1, color in bars:
             draw.rounded_rectangle((x0, y0, x1, y1), radius=3, fill=color)
@@ -663,8 +694,8 @@ class VolumeBoosterProApp(ctk.CTk):
             if settings:
                 self._apply_settings_dict(settings, preset_label)
                 self.status_label.configure(
-                    text=f"🎧 Auto-loaded profile for: {dev_name[:28]}",
-                    text_color="#10b981",
+                    text=f"Auto-loaded profile for: {dev_name[:28]}",
+                    text_color="#2f6690",
                 )
                 return
 
@@ -684,89 +715,93 @@ class VolumeBoosterProApp(ctk.CTk):
 
     def _build_ui(self):
         header = ctk.CTkFrame(self, fg_color="transparent")
-        header.pack(fill="x", padx=18, pady=(10, 4))
+        header.pack(fill="x", padx=18, pady=(12, 6))
+        body = ctk.CTkFrame(self, fg_color="transparent")
+        body.pack(fill="both", expand=True, padx=18, pady=(0, 12))
+        left = ctk.CTkFrame(body, fg_color="transparent", width=390)
+        left.pack(side="left", fill="y", padx=(0, 12))
 
         ctk.CTkLabel(
             header,
             text="Volume Booster Pro",
             font=("Segoe UI", 18, "bold"),
-            text_color="#ffffff",
+            text_color="#17191a",
         ).pack(side="left")
 
         self.ab_btn = ctk.CTkButton(
             header,
-            text="A/B: PROCESSED",
+            text="Processed",
             width=112,
             height=28,
             font=("Segoe UI", 10, "bold"),
-            fg_color="#10b981",
-            hover_color="#059669",
+            fg_color="#2f6690",
+            hover_color="#24506f",
             command=self.toggle_ab_bypass,
         )
         self.ab_btn.pack(side="right", padx=(3, 0))
 
         ctk.CTkButton(
             header,
-            text="⚙ APO",
+            text="Setup",
             width=64,
             height=28,
             font=("Segoe UI", 10, "bold"),
-            fg_color="#262626",
-            hover_color="#374151",
+            fg_color="#33373b",
+            hover_color="#4a4f54",
             command=self.open_apo_device_selector,
         ).pack(side="right", padx=3)
 
         if HAS_TRAY:
             ctk.CTkButton(
                 header,
-                text="🗕 Tray",
+                text="Hide",
                 width=62,
                 height=28,
                 font=("Segoe UI", 10, "bold"),
-                fg_color="#262626",
-                hover_color="#374151",
+                fg_color="#33373b",
+                hover_color="#4a4f54",
                 command=self.hide_to_tray,
             ).pack(side="right", padx=3)
 
-        gauge_card = ctk.CTkFrame(self, fg_color="#1a1a1a", corner_radius=14)
-        gauge_card.pack(fill="x", padx=18, pady=4)
+        gauge_card = ctk.CTkFrame(left, fg_color="#e4e5e2", corner_radius=2)
+        gauge_card.pack(fill="x")
 
         self.device_badge = ctk.CTkLabel(
             gauge_card,
-            text=f"🔊 Active Output: {self.current_device_name}",
+            text=f"Active Output: {self.current_device_name}",
             font=("Segoe UI", 11, "bold"),
-            text_color="#22d3ee",
+            text_color="#1f4e70",
         )
         self.device_badge.pack(pady=(8, 0))
 
         self.gauge = CircularGauge(gauge_card, size=130)
-        self.gauge.pack(pady=(4, 2))
+        self.gauge.pack(fill="x", padx=8, pady=(4, 2))
 
         self.status_label = ctk.CTkLabel(
             gauge_card,
-            text="✅ Live DSP Active",
+            text="Live DSP Active",
             font=("Segoe UI", 10, "bold"),
-            text_color="#10b981",
+            text_color="#2f6690",
         )
         self.status_label.pack(pady=(0, 6))
 
-        preset_bar = ctk.CTkFrame(gauge_card, fg_color="#242424", corner_radius=10)
+        preset_bar = ctk.CTkFrame(gauge_card, fg_color="#d8d9d6", corner_radius=2)
         preset_bar.pack(fill="x", padx=12, pady=(0, 10))
 
         ctk.CTkLabel(
             preset_bar,
             text="Preset:",
             font=("Segoe UI", 11, "bold"),
-            text_color="#9ca3af",
+            text_color="#4d5256",
         ).pack(side="left", padx=(10, 6), pady=6)
 
         self.preset_dropdown = ctk.CTkOptionMenu(
             preset_bar,
             values=list(self.presets.keys()),
-            width=200,
+            width=150,
             height=28,
-            fg_color="#333333",
-            button_color="#3b8ed0",
+            fg_color="#33373b",
+            button_color="#2f6690",
             font=("Segoe UI", 11, "bold"),
             command=self.on_select_preset,
         )
@@ -775,38 +810,38 @@ class VolumeBoosterProApp(ctk.CTk):
 
         ctk.CTkButton(
             preset_bar,
-            text="+ Save",
+            text="Save",
             width=64,
             height=28,
             font=("Segoe UI", 11, "bold"),
-            fg_color="#10b981",
-            hover_color="#059669",
+            fg_color="#2f6690",
+            hover_color="#24506f",
             command=self.open_save_preset_dialog,
         ).pack(side="left", padx=4, pady=6)
 
         ctk.CTkButton(
             preset_bar,
-            text="🗑",
-            width=34,
+            text="Delete",
+            width=60,
             height=28,
             font=("Segoe UI", 12),
-            fg_color="#dc2626",
-            hover_color="#b91c1c",
+            fg_color="#8f3d2e",
+            hover_color="#743225",
             command=self.delete_selected_preset,
         ).pack(side="right", padx=(2, 8), pady=6)
 
         self.tabview = ctk.CTkTabview(
-            self,
-            fg_color="#1a1a1a",
-            segmented_button_fg_color="#262626",
-            segmented_button_selected_color="#3b8ed0",
-            corner_radius=14,
+            body,
+            fg_color="#e4e5e2",
+            segmented_button_fg_color="#33373b",
+            segmented_button_selected_color="#2f6690",
+            corner_radius=2,
         )
-        self.tabview.pack(fill="both", expand=True, padx=18, pady=4)
+        self.tabview.pack(side="left", fill="both", expand=True)
 
-        self.tab_main = self.tabview.add("Gain & Spatial 3D")
-        self.tab_eq = self.tabview.add("10-Band EQ")
-        self.tab_smart = self.tabview.add("Smart & Protection")
+        self.tab_main = self.tabview.add("Gain and space")
+        self.tab_eq = self.tabview.add("Equalizer")
+        self.tab_smart = self.tabview.add("Protection")
         self.tab_about = self.tabview.add("About")
 
         self._build_main_spatial_tab()
@@ -814,8 +849,8 @@ class VolumeBoosterProApp(ctk.CTk):
         self._build_smart_tab()
         self._build_about_tab()
 
-        media_card = ctk.CTkFrame(self, fg_color="#1a1a1a", corner_radius=14)
-        media_card.pack(fill="x", padx=18, pady=(4, 10))
+        media_card = ctk.CTkFrame(left, fg_color="#e4e5e2", corner_radius=2)
+        media_card.pack(side="bottom", fill="x")
 
         info_row = ctk.CTkFrame(media_card, fg_color="transparent")
         info_row.pack(fill="x", padx=14, pady=(8, 6))
@@ -826,8 +861,9 @@ class VolumeBoosterProApp(ctk.CTk):
         self.track_title_label = ctk.CTkLabel(
             text_col,
             text="No active media detected",
+            wraplength=170,
             font=("Segoe UI", 12, "bold"),
-            text_color="#ffffff",
+            text_color="#17191a",
             anchor="w",
         )
         self.track_title_label.pack(fill="x")
@@ -835,8 +871,9 @@ class VolumeBoosterProApp(ctk.CTk):
         self.track_artist_label = ctk.CTkLabel(
             text_col,
             text="Play music or video to control playback",
+            wraplength=170,
             font=("Segoe UI", 10),
-            text_color="#9ca3af",
+            text_color="#4d5256",
             anchor="w",
         )
         self.track_artist_label.pack(fill="x")
@@ -846,28 +883,28 @@ class VolumeBoosterProApp(ctk.CTk):
 
         ctk.CTkButton(
             btn_col,
-            text="⏮",
-            width=38,
+            text="Prev",
+            width=48,
             height=32,
-            fg_color="#262626",
+            fg_color="#33373b",
             command=lambda: self._trigger_media_action("prev"),
         ).pack(side="left", padx=2)
 
         ctk.CTkButton(
             btn_col,
-            text="⏯",
+            text="Play",
             width=46,
             height=32,
-            fg_color="#3b8ed0",
+            fg_color="#2f6690",
             command=lambda: self._trigger_media_action("play_pause"),
         ).pack(side="left", padx=2)
 
         ctk.CTkButton(
             btn_col,
-            text="⏭",
-            width=38,
+            text="Next",
+            width=48,
             height=32,
-            fg_color="#262626",
+            fg_color="#33373b",
             command=lambda: self._trigger_media_action("next"),
         ).pack(side="left", padx=2)
 
@@ -876,7 +913,7 @@ class VolumeBoosterProApp(ctk.CTk):
         row.pack(fill="x", padx=10, pady=(2, 0))
 
         ctk.CTkLabel(
-            row, text=label_text, font=("Segoe UI", 11, "bold"), text_color="#e5e7eb"
+            row, text=label_text, font=("Segoe UI", 11, "bold"), text_color="#17191a"
         ).pack(side="left")
 
         val_lbl = ctk.CTkLabel(
@@ -884,14 +921,14 @@ class VolumeBoosterProApp(ctk.CTk):
         )
         val_lbl.pack(side="right")
 
-        slider = ctk.CTkSlider(
+        slider = Fader(
             parent,
             from_=from_,
             to=to_,
             number_of_steps=int(to_ - from_),
             height=14,
             progress_color=color,
-            button_color="#ffffff",
+            button_color="#17191a",
             command=callback,
         )
         slider.set(init_val)
@@ -901,18 +938,18 @@ class VolumeBoosterProApp(ctk.CTk):
     def _format_bass_label(self, val):
         bass_db = round(14.0 * (val / 100.0), 1)
         if val > 100:
-            return f"{val}% (+{bass_db} dB SLAM)"
+            return f"{val}% (+{bass_db} dB)"
         return f"{val}% (+{bass_db} dB)"
 
     def _build_main_spatial_tab(self):
         self.sys_slider, self.sys_vol_label = self._add_slider_row(
-            self.tab_main, "System Volume", 0, 100, self.sys_vol, "#3b8ed0", self.on_sys_volume_change
+            self.tab_main, "System Volume", 0, 100, self.sys_vol, "#2f6690", self.on_sys_volume_change
         )
         self.boost_slider, self.boost_vol_label = self._add_slider_row(
-            self.tab_main, "Volume Booster", 100, 300, 100, "#f59e0b", self.on_boost_change
+            self.tab_main, "Boost", 100, 300, 100, "#945d00", self.on_boost_change
         )
         self.bass_slider, self.bass_vol_label = self._add_slider_row(
-            self.tab_main, "Sub-Bass & Punch Booster", 0, 150, 0, "#a855f7", self.on_bass_change
+            self.tab_main, "Bass", 0, 150, 0, "#2f6690", self.on_bass_change
         )
         self.bass_vol_label.configure(text=self._format_bass_label(0))
 
@@ -920,7 +957,7 @@ class VolumeBoosterProApp(ctk.CTk):
         q_frame.pack(fill="x", padx=10, pady=3)
 
         self.mute_btn = ctk.CTkButton(
-            q_frame, text="Mute", width=65, height=26, fg_color="#262626", command=self.toggle_mute
+            q_frame, text="Mute", width=65, height=26, fg_color="#33373b", command=self.toggle_mute
         )
         self.mute_btn.pack(side="left", padx=(0, 4))
 
@@ -930,43 +967,43 @@ class VolumeBoosterProApp(ctk.CTk):
                 text=f"{pct}%",
                 width=54,
                 height=26,
-                fg_color="#262626",
+                fg_color="#33373b",
                 command=lambda p=pct: self.apply_volume_preset(p),
             ).pack(side="left", padx=2)
 
         ctk.CTkButton(
             q_frame,
-            text="MAX",
+            text="300%",
             width=58,
             height=26,
-            fg_color="#dc2626",
+            fg_color="#8f3d2e",
             command=lambda: self.apply_volume_preset(300),
         ).pack(side="right")
 
         ctk.CTkLabel(
             self.tab_main,
-            text="SPATIAL AUDIO ENGINE",
+            text="Spatial",
             font=("Segoe UI", 10, "bold"),
-            text_color="#22d3ee",
+            text_color="#1f4e70",
         ).pack(pady=(4, 0))
 
         self.width_slider, self.width_label = self._add_slider_row(
-            self.tab_main, "Stereo Width (3D Soundstage)", 0, 200, 100, "#06b6d4", self.on_spatial_param_change
+            self.tab_main, "Stereo Width (3D Soundstage)", 0, 200, 100, "#2f6690", self.on_spatial_param_change
         )
         self.crossfeed_slider, self.crossfeed_label = self._add_slider_row(
-            self.tab_main, "Headphone Crossfeed", 0, 100, 0, "#06b6d4", self.on_spatial_param_change
+            self.tab_main, "Headphone Crossfeed", 0, 100, 0, "#2f6690", self.on_spatial_param_change
         )
         self.distance_slider, self.distance_label = self._add_slider_row(
-            self.tab_main, "Virtual Distance (Air & Depth)", 0, 100, 0, "#06b6d4", self.on_spatial_param_change
+            self.tab_main, "Virtual Distance (Air & Depth)", 0, 100, 0, "#2f6690", self.on_spatial_param_change
         )
         self.elevation_slider, self.elevation_label = self._add_slider_row(
-            self.tab_main, "Height / Elevation (HRTF)", 0, 100, 0, "#06b6d4", self.on_spatial_param_change
+            self.tab_main, "Height / Elevation (HRTF)", 0, 100, 0, "#2f6690", self.on_spatial_param_change
         )
         self.center_slider, self.center_label = self._add_slider_row(
-            self.tab_main, "Center Dialogue Focus", 0, 100, 0, "#06b6d4", self.on_spatial_param_change
+            self.tab_main, "Center Dialogue Focus", 0, 100, 0, "#2f6690", self.on_spatial_param_change
         )
 
-        room_card = ctk.CTkFrame(self.tab_main, fg_color="#222222", corner_radius=10)
+        room_card = ctk.CTkFrame(self.tab_main, fg_color="#d8d9d6", corner_radius=2)
         room_card.pack(fill="x", padx=8, pady=(5, 2))
 
         room_row = ctk.CTkFrame(room_card, fg_color="transparent")
@@ -976,7 +1013,7 @@ class VolumeBoosterProApp(ctk.CTk):
             room_row,
             text="Acoustic Environment:",
             font=("Segoe UI", 11, "bold"),
-            text_color="#e5e7eb",
+            text_color="#17191a",
         ).pack(side="left")
 
         self.room_dropdown = ctk.CTkOptionMenu(
@@ -984,8 +1021,8 @@ class VolumeBoosterProApp(ctk.CTk):
             values=ACOUSTIC_ENVIRONMENTS,
             width=180,
             height=26,
-            fg_color="#0891b2",
-            button_color="#0e7490",
+            fg_color="#33373b",
+            button_color="#4a4f54",
             font=("Segoe UI", 11, "bold"),
             command=self.set_room_mode,
         )
@@ -998,7 +1035,7 @@ class VolumeBoosterProApp(ctk.CTk):
             0,
             200,
             100,
-            "#22d3ee",
+            "#1f4e70",
             self.on_env_intensity_change,
         )
 
@@ -1020,8 +1057,8 @@ class VolumeBoosterProApp(ctk.CTk):
                 width=74,
                 height=28,
                 font=("Segoe UI", 10, "bold"),
-                fg_color="#262626",
-                hover_color="#3b8ed0",
+                fg_color="#33373b",
+                hover_color="#2f6690",
                 command=lambda c=curve: self.apply_eq_curve(c),
             ).pack(side="left", padx=2)
 
@@ -1033,18 +1070,18 @@ class VolumeBoosterProApp(ctk.CTk):
             col.pack(side="left", fill="y", expand=True)
 
             val_lbl = ctk.CTkLabel(
-                col, text="0dB", font=("Segoe UI", 9, "bold"), text_color="#9ca3af"
+                col, text="0dB", font=("Segoe UI", 9, "bold"), text_color="#4d5256"
             )
             val_lbl.pack()
 
-            slider = ctk.CTkSlider(
+            slider = Fader(
                 col,
                 from_=-12,
                 to=12,
                 number_of_steps=48,
                 orientation="vertical",
                 height=225,
-                progress_color="#3b8ed0",
+                progress_color="#2f6690",
                 command=lambda v, f=freq: self.on_eq_band_change(f, v),
             )
             slider.set(0)
@@ -1052,14 +1089,14 @@ class VolumeBoosterProApp(ctk.CTk):
 
             freq_lbl = f"{freq // 1000}k" if freq >= 1000 else str(freq)
             ctk.CTkLabel(
-                col, text=freq_lbl, font=("Segoe UI", 9, "bold"), text_color="#e5e7eb"
+                col, text=freq_lbl, font=("Segoe UI", 9, "bold"), text_color="#17191a"
             ).pack()
 
             self.eq_sliders[freq] = slider
             self.eq_val_labels[freq] = val_lbl
 
     def _build_smart_tab(self):
-        clip_card = ctk.CTkFrame(self.tab_smart, fg_color="#242424", corner_radius=10)
+        clip_card = ctk.CTkFrame(self.tab_smart, fg_color="#d8d9d6", corner_radius=2)
         clip_card.pack(fill="x", padx=10, pady=(8, 5))
 
         self.clip_switch = ctk.CTkSwitch(
@@ -1075,12 +1112,12 @@ class VolumeBoosterProApp(ctk.CTk):
             clip_card,
             text="Automatically protects clarity when stacking heavy bass + >150% volume boost while preserving low-end thump.",
             font=("Segoe UI", 10),
-            text_color="#9ca3af",
+            text_color="#4d5256",
             wraplength=380,
             justify="left",
         ).pack(anchor="w", padx=12, pady=(0, 8))
 
-        app_card = ctk.CTkFrame(self.tab_smart, fg_color="#242424", corner_radius=10)
+        app_card = ctk.CTkFrame(self.tab_smart, fg_color="#d8d9d6", corner_radius=2)
         app_card.pack(fill="both", expand=True, padx=10, pady=(4, 8))
 
         self.auto_app_switch = ctk.CTkSwitch(
@@ -1095,7 +1132,7 @@ class VolumeBoosterProApp(ctk.CTk):
             app_card,
             text="Active Audio App: Idle (Enable switch to monitor)",
             font=("Segoe UI", 11, "bold"),
-            text_color="#22d3ee",
+            text_color="#1f4e70",
         )
         self.detected_app_label.pack(anchor="w", padx=12, pady=(0, 6))
 
@@ -1111,8 +1148,8 @@ class VolumeBoosterProApp(ctk.CTk):
             values=initial_apps,
             width=185,
             height=26,
-            fg_color="#333333",
-            button_color="#3b8ed0",
+            fg_color="#33373b",
+            button_color="#2f6690",
             font=("Segoe UI", 10, "bold"),
         )
         self.app_selector_dropdown.set(initial_apps[0])
@@ -1120,23 +1157,23 @@ class VolumeBoosterProApp(ctk.CTk):
 
         ctk.CTkButton(
             picker_row,
-            text="↻",
-            width=30,
+            text="Refresh",
+            width=70,
             height=26,
             font=("Segoe UI", 11, "bold"),
-            fg_color="#262626",
-            hover_color="#374151",
+            fg_color="#33373b",
+            hover_color="#4a4f54",
             command=self._refresh_selectable_apps,
         ).pack(side="left", padx=2)
 
         ctk.CTkButton(
             picker_row,
-            text="🚫 Ignore App",
+            text="Ignore App",
             width=92,
             height=26,
             font=("Segoe UI", 10, "bold"),
-            fg_color="#4b5563",
-            hover_color="#374151",
+            fg_color="#4a4e55",
+            hover_color="#4a4f54",
             command=self._ignore_selected_app,
         ).pack(side="right", padx=(2, 2))
 
@@ -1149,8 +1186,8 @@ class VolumeBoosterProApp(ctk.CTk):
             values=list(self.presets.keys()),
             width=215,
             height=26,
-            fg_color="#333333",
-            button_color="#10b981",
+            fg_color="#33373b",
+            button_color="#2f6690",
             font=("Segoe UI", 10, "bold"),
         )
         self.app_target_preset_dropdown.set("Poly BT700 Music")
@@ -1162,19 +1199,19 @@ class VolumeBoosterProApp(ctk.CTk):
             width=88,
             height=26,
             font=("Segoe UI", 10, "bold"),
-            fg_color="#10b981",
-            hover_color="#059669",
+            fg_color="#2f6690",
+            hover_color="#24506f",
             command=self._bind_selected_app_profile,
         ).pack(side="left", padx=2)
 
         ctk.CTkButton(
             bind_row,
-            text="🗑",
-            width=32,
+            text="Delete",
+            width=60,
             height=26,
             font=("Segoe UI", 11),
-            fg_color="#dc2626",
-            hover_color="#b91c1c",
+            fg_color="#8f3d2e",
+            hover_color="#743225",
             command=self._remove_selected_app_binding,
         ).pack(side="right", padx=(2, 2))
 
@@ -1182,7 +1219,7 @@ class VolumeBoosterProApp(ctk.CTk):
             app_card,
             text="",
             font=("Segoe UI", 9),
-            text_color="#9ca3af",
+            text_color="#4d5256",
             wraplength=390,
             justify="left",
         )
@@ -1248,7 +1285,7 @@ class VolumeBoosterProApp(ctk.CTk):
         self._update_app_rules_summary()
         self.last_detected_app = ""
         self.status_label.configure(
-            text=f"🔗 Bound '{app_name}' → '{target_preset}'", text_color="#22d3ee"
+            text=f"Bound '{app_name}' → '{target_preset}'", text_color="#1f4e70"
         )
 
     def _remove_selected_app_binding(self):
@@ -1258,7 +1295,7 @@ class VolumeBoosterProApp(ctk.CTk):
             self._save_app_profiles()
             self._update_app_rules_summary()
             self.status_label.configure(
-                text=f"🗑 Removed rule for '{app_name}'", text_color="#9ca3af"
+                text=f"Removed rule for '{app_name}'", text_color="#4d5256"
             )
 
     def _ignore_selected_app(self):
@@ -1271,11 +1308,11 @@ class VolumeBoosterProApp(ctk.CTk):
         self._update_app_rules_summary()
         self._refresh_selectable_apps()
         self.status_label.configure(
-            text=f"🚫 Ignored non-audio app: '{app_name}'", text_color="#f59e0b"
+            text=f"Ignored non-audio app: '{app_name}'", text_color="#945d00"
         )
 
     def _build_about_tab(self):
-        hero_card = ctk.CTkFrame(self.tab_about, fg_color="#242424", corner_radius=12)
+        hero_card = ctk.CTkFrame(self.tab_about, fg_color="#d8d9d6", corner_radius=12)
         hero_card.pack(fill="x", padx=12, pady=(10, 6))
 
         png_path = get_bundled_asset_path("app_icon.png")
@@ -1295,34 +1332,34 @@ class VolumeBoosterProApp(ctk.CTk):
             hero_card,
             text="Volume Booster Pro",
             font=("Segoe UI", 19, "bold"),
-            text_color="#ffffff",
+            text_color="#17191a",
         ).pack(pady=(4, 1))
 
         ctk.CTkLabel(
             hero_card,
-            text=f"Version {APP_VERSION}  •  Spatial & Studio DSP Engine",
+            text=f"Version {APP_VERSION}  •  Equalizer and spatial processing",
             font=("Segoe UI", 11, "bold"),
-            text_color="#22d3ee",
+            text_color="#1f4e70",
         ).pack(pady=(0, 8))
 
-        author_badge = ctk.CTkFrame(hero_card, fg_color="#1a1a1a", corner_radius=8)
+        author_badge = ctk.CTkFrame(hero_card, fg_color="#e4e5e2", corner_radius=8)
         author_badge.pack(padx=20, pady=(2, 12), fill="x")
 
         ctk.CTkLabel(
             author_badge,
             text="Coded by 'E.G.Kane' 2026",
             font=("Segoe UI", 14, "bold"),
-            text_color="#10b981",
+            text_color="#2f6690",
         ).pack(pady=8)
 
-        details_card = ctk.CTkFrame(self.tab_about, fg_color="#242424", corner_radius=12)
+        details_card = ctk.CTkFrame(self.tab_about, fg_color="#d8d9d6", corner_radius=12)
         details_card.pack(fill="both", expand=True, padx=12, pady=(4, 10))
 
         ctk.CTkLabel(
             details_card,
             text="SYSTEM & DSP ARCHITECTURE",
             font=("Segoe UI", 10, "bold"),
-            text_color="#9ca3af",
+            text_color="#4d5256",
         ).pack(anchor="w", padx=14, pady=(10, 4))
 
         specs_text = (
@@ -1334,7 +1371,7 @@ class VolumeBoosterProApp(ctk.CTk):
             details_card,
             text=specs_text,
             font=("Segoe UI", 10),
-            text_color="#e5e7eb",
+            text_color="#17191a",
             wraplength=380,
             justify="left",
         ).pack(anchor="w", padx=14, pady=(0, 10))
@@ -1355,8 +1392,8 @@ class VolumeBoosterProApp(ctk.CTk):
                 )
             except Exception as e:
                 self.status_label.configure(
-                    text=f"⚠️ Could not launch APO Setup: {e}",
-                    text_color="#f59e0b",
+                    text=f"Could not launch APO Setup: {e}",
+                    text_color="#945d00",
                 )
         else:
             install_now = messagebox.askyesno(
@@ -1396,8 +1433,8 @@ class VolumeBoosterProApp(ctk.CTk):
         self._save_device_default_state()
         self._refresh_tray_menu()
         self.status_label.configure(
-            text=f"💾 Saved '{clean_name}' as default for this device",
-            text_color="#22d3ee",
+            text=f"Saved '{clean_name}' as default for this device",
+            text_color="#1f4e70",
         )
 
     def _apply_settings_dict(self, data, label_name):
@@ -1417,11 +1454,11 @@ class VolumeBoosterProApp(ctk.CTk):
         self.bass_boost = int(data.get("bass_boost", 0))
         self.bass_slider.set(self.bass_boost)
         self.bass_slider.configure(
-            progress_color="#ec4899" if self.bass_boost > 100 else "#a855f7"
+            progress_color="#945d00" if self.bass_boost > 100 else "#2f6690"
         )
         self.bass_vol_label.configure(
             text=self._format_bass_label(self.bass_boost),
-            text_color="#f472b6" if self.bass_boost > 100 else "#a855f7",
+            text_color="#945d00" if self.bass_boost > 100 else "#2f6690",
         )
 
         self.stereo_width = int(data.get("stereo_width", 100))
@@ -1472,16 +1509,16 @@ class VolumeBoosterProApp(ctk.CTk):
         self._apply_apo_dsp()
         self._sync_ui_states()
         self.status_label.configure(
-            text=f"✅ Loaded '{preset_name}' for {self.current_device_name[:24]}",
-            text_color="#10b981",
+            text=f"Loaded '{preset_name}' for {self.current_device_name[:24]}",
+            text_color="#2f6690",
         )
 
     def delete_selected_preset(self):
         selected = self.preset_dropdown.get()
         if selected in DEFAULT_PRESETS:
             self.status_label.configure(
-                text="⚠️ Built-in starter presets cannot be deleted",
-                text_color="#f59e0b",
+                text="Built-in starter presets cannot be deleted",
+                text_color="#945d00",
             )
             return
 
@@ -1496,7 +1533,7 @@ class VolumeBoosterProApp(ctk.CTk):
             self.on_select_preset(keys[0])
             self._refresh_tray_menu()
             self.status_label.configure(
-                text=f"🗑 Deleted preset: '{selected}'", text_color="#9ca3af"
+                text=f"Deleted preset: '{selected}'", text_color="#4d5256"
             )
 
     # --- Unified Tandem Volume & Booster Controller ---
@@ -1550,9 +1587,9 @@ class VolumeBoosterProApp(ctk.CTk):
     def toggle_ab_bypass(self):
         self.is_bypassed = not self.is_bypassed
         if self.is_bypassed:
-            self.ab_btn.configure(text="A/B: RAW BYPASS", fg_color="#6b7280")
+            self.ab_btn.configure(text="Bypassed", fg_color="#6b7280")
         else:
-            self.ab_btn.configure(text="A/B: PROCESSED", fg_color="#10b981")
+            self.ab_btn.configure(text="Processed", fg_color="#2f6690")
         self._refresh_tray_menu()
         self._apply_apo_dsp()
         self._sync_ui_states()
@@ -1641,11 +1678,11 @@ class VolumeBoosterProApp(ctk.CTk):
         val = int(round(value))
         self.bass_boost = val
         self.bass_slider.configure(
-            progress_color="#ec4899" if val > 100 else "#a855f7"
+            progress_color="#945d00" if val > 100 else "#2f6690"
         )
         self.bass_vol_label.configure(
             text=self._format_bass_label(val),
-            text_color="#f472b6" if val > 100 else "#a855f7",
+            text_color="#945d00" if val > 100 else "#2f6690",
         )
         self._schedule_apo_dsp()
         self._sync_ui_states()
@@ -1668,12 +1705,12 @@ class VolumeBoosterProApp(ctk.CTk):
 
     def _update_env_slider_state(self):
         if self.room_mode == "None":
-            self.env_intensity_slider.configure(state="disabled", progress_color="#4b5563")
+            self.env_intensity_slider.configure(state="disabled", progress_color="#4a4e55")
             self.env_intensity_label.configure(text="Off", text_color="#6b7280")
         else:
-            self.env_intensity_slider.configure(state="normal", progress_color="#22d3ee")
+            self.env_intensity_slider.configure(state="normal", progress_color="#1f4e70")
             self.env_intensity_label.configure(
-                text=f"{self.room_intensity}%", text_color="#22d3ee"
+                text=f"{self.room_intensity}%", text_color="#1f4e70"
             )
 
     def set_room_mode(self, mode):
@@ -1766,15 +1803,15 @@ class VolumeBoosterProApp(ctk.CTk):
                 self._write_neutral_bypass_dsp("A/B Comparison: RAW BYPASS")
                 if hasattr(self, "status_label"):
                     self.status_label.configure(
-                        text="⏸ A/B Bypass Active — Listening to Raw Audio",
-                        text_color="#9ca3af",
+                        text="A/B Bypass Active — Listening to Raw Audio",
+                        text_color="#4d5256",
                     )
                 return
             else:
                 if hasattr(self, "status_label") and os.path.isdir(self.apo_dir):
                     self.status_label.configure(
-                        text=f"✅ Live DSP Active ({self.current_preset_name})",
-                        text_color="#10b981",
+                        text=f"Live DSP Active ({self.current_preset_name})",
+                        text_color="#2f6690",
                     )
 
             boost_ratio = max(0.0, (self.boost_vol - 100) / 200.0)
@@ -1957,10 +1994,10 @@ class VolumeBoosterProApp(ctk.CTk):
 
     def _sync_ui_states(self):
         if self.is_muted:
-            self.mute_btn.configure(text="Unmute", fg_color="#dc2626")
+            self.mute_btn.configure(text="Unmute", fg_color="#8f3d2e")
             self.gauge.draw_gauge(0, 0, 100, self.is_bypassed)
         else:
-            self.mute_btn.configure(text="Mute", fg_color="#262626")
+            self.mute_btn.configure(text="Mute", fg_color="#33373b")
             effective = self.sys_vol if self.sys_vol < 100 else self.boost_vol
             self.gauge.draw_gauge(
                 effective, self.bass_boost, self.stereo_width, self.is_bypassed
@@ -2031,7 +2068,7 @@ class VolumeBoosterProApp(ctk.CTk):
             self.volume_interface = new_iface
             if new_dev_name != self.current_device_name:
                 self.current_device_name = new_dev_name
-                self.device_badge.configure(text=f"🔊 Active Output: {new_dev_name}")
+                self.device_badge.configure(text=f"Active Output: {new_dev_name}")
                 self._load_default_for_device(new_dev_name)
                 self._apply_apo_dsp()
                 self._sync_ui_states()
@@ -2080,6 +2117,820 @@ class VolumeBoosterProApp(ctk.CTk):
             )
 
 
+class App137(VolumeBoosterProApp):
+    """1.3.7: safety cap, output meter, hotkeys, startup, import/export, balance, EQ curve."""
+    RUN_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
+    PRESET_KEYS = {"boost_vol": (100, 300), "bass_boost": (0, 150), "stereo_width": (0, 200),
+                   "crossfeed": (0, 100), "distance": (0, 100), "elevation": (0, 100),
+                   "center_focus": (0, 100), "room_intensity": (0, 200)}
+
+    def _build_ui(self):
+        self.x_path = os.path.join(self.base_dir, "extras.json")
+        self.x = self._load_json(self.x_path, {"cap": 200, "balance": 0, "hotkeys": True, "correction": []})
+        self._meter_dev, self._meter_name, self._clip_until, self._curve_state = None, None, 0, None
+        self._keys = []
+        super()._build_ui()
+        self.geometry("920x800")
+
+        tab = self.tabview.add("Tools")
+
+        def label(text):
+            w = ctk.CTkLabel(tab, text=text, anchor="w", justify="left", wraplength=440)
+            w.pack(fill="x", padx=12, pady=(8, 0))
+            return w
+
+        def button(text, command):
+            ctk.CTkButton(tab, text=text, command=command).pack(anchor="w", padx=12, pady=3)
+
+        def slider(lo, hi, value, command):
+            f = Fader(tab, lo, hi, command=command)
+            f.pack(fill="x", padx=12)
+            f.set(value)
+            return f
+
+        self.cap_label = label(f"Maximum boost: {self.x['cap']}%")
+        self.cap_fader = slider(100, 300, self.x["cap"], self._set_cap)
+        self.bal_label = label(self._balance_text())
+        slider(-100, 100, self.x["balance"], self._set_balance)
+
+        self.hot_switch = ctk.CTkSwitch(tab, text="Global hotkeys: Ctrl+Alt+Up, Down, M (mute), B (bypass), F (footsteps)",
+                                        command=self._toggle_hotkeys)
+        self.hot_switch.pack(anchor="w", padx=12, pady=8)
+        self.start_switch = ctk.CTkSwitch(tab, text="Start with Windows, minimized", command=self._toggle_startup)
+        self.start_switch.pack(anchor="w", padx=12, pady=4)
+        if self._startup_enabled():
+            self.start_switch.select()
+        self.x_status = label("")
+        button("Export presets", self._export_presets)
+        button("Import presets", self._import_presets)
+        button("Import headphone correction (.txt)", self._import_correction)
+        button("Remove headphone correction", lambda: self._set_correction([]))
+
+        self.live = ctk.CTkCanvas(self.gauge.master, height=26, bg="#17191a", highlightthickness=0)
+        self.live.pack(fill="x", padx=8, pady=(0, 6), after=self.gauge)
+
+        first = self.tab_eq.winfo_children()[0]
+        self.curve = ctk.CTkCanvas(self.tab_eq, height=150, bg="#17191a", highlightthickness=0)
+        self.curve.pack(fill="x", padx=8, pady=4, before=first)
+        self.curve.bind("<Button-1>", self._drag_curve)
+        self.curve.bind("<B1-Motion>", self._drag_curve)
+
+        if self.x["hotkeys"]:
+            self.hot_switch.select()
+            self._start_hotkeys()
+        self.after(300, self._tick)
+
+    # Safety cap: enforced wherever boost reaches Equalizer APO
+    def _set_volume_tandem(self, sys_pct, boost_pct, **kw):
+        if boost_pct > self.x["cap"]:
+            boost_pct, kw["update_sliders"] = self.x["cap"], True
+        super()._set_volume_tandem(sys_pct, boost_pct, **kw)
+
+    def _set_cap(self, value):
+        value = int(value)
+        if value > 200 and self.x["cap"] <= 200:
+            if not messagebox.askyesno("Raise the limit?", "Boost above 200% can damage hearing and speakers. Allow it?"):
+                value = 200
+            self.cap_fader.set(value)
+        self.x["cap"] = value
+        self.cap_label.configure(text=f"Maximum boost: {value}%")
+        self._save_json(self.x_path, self.x)
+        if self.boost_vol > value:
+            self._set_volume_tandem(self.sys_vol, value, immediate_dsp=True)
+
+    def _apply_apo_dsp(self):
+        if self.boost_vol > self.x["cap"]:
+            self.boost_vol = self.x["cap"]
+            self.boost_slider.set(self.boost_vol)
+            self.boost_vol_label.configure(text=f"{self.boost_vol}%")
+            self._sync_ui_states()
+        super()._apply_apo_dsp()
+        bal = self.x["balance"]
+        if self.is_bypassed or not os.path.isdir(self.apo_dir) or not (bal or self.x["correction"]):
+            return
+        lines = ["Channel: all"] + self.x["correction"]
+        if bal:
+            side = "L" if bal > 0 else "R"
+            lines += [f"Channel: {side}", f"Preamp: {-abs(bal) * 0.12:.1f} dB", "Channel: all"]
+        try:
+            with open(self.apo_config_path, "a", encoding="ascii", errors="ignore") as f:
+                f.write("\n".join(lines) + "\n")
+            self._trigger_apo_reload()
+        except OSError as e:
+            self.x_status.configure(text=f"Could not write to Equalizer APO: {e}")
+
+    def _balance_text(self):
+        b = self.x["balance"]
+        return "Balance: centre" if b == 0 else f"Balance: {abs(b)}% toward {'right' if b > 0 else 'left'}"
+
+    def _set_balance(self, value):
+        self.x["balance"] = int(value)
+        self.bal_label.configure(text=self._balance_text())
+        self._save_json(self.x_path, self.x)
+        self._schedule_apo_dsp()
+
+    # Start with Windows
+    def _startup_enabled(self):
+        try:
+            with winreg.OpenKey(winreg.HKEY_CURRENT_USER, self.RUN_KEY) as k:
+                winreg.QueryValueEx(k, "VolumeBoosterPro")
+            return True
+        except OSError:
+            return False
+
+    def _toggle_startup(self):
+        try:
+            with winreg.OpenKey(winreg.HKEY_CURRENT_USER, self.RUN_KEY, 0, winreg.KEY_SET_VALUE) as k:
+                if self.start_switch.get():
+                    exe = sys.executable.replace("python.exe", "pythonw.exe")
+                    script = "" if getattr(sys, "frozen", False) else f' "{os.path.abspath(__file__)}"'
+                    winreg.SetValueEx(k, "VolumeBoosterPro", 0, winreg.REG_SZ, f'"{exe}"{script} --minimized')
+                else:
+                    winreg.DeleteValue(k, "VolumeBoosterPro")
+        except OSError as e:
+            self.x_status.configure(text=f"Could not change startup setting: {e}")
+
+    # Import and export
+    def _export_presets(self):
+        path = filedialog.asksaveasfilename(defaultextension=".json", filetypes=[("Presets", "*.json")])
+        if path:
+            self._save_json(path, self.presets)
+            self.x_status.configure(text="Presets exported.")
+
+    def _import_presets(self):
+        path = filedialog.askopenfilename(filetypes=[("Presets", "*.json")])
+        if not path:
+            return
+        added = 0
+        try:
+            with open(path, encoding="utf-8") as f:
+                data = json.load(f)
+            for name, p in data.items():
+                if name in self.presets:
+                    continue
+                clean = {k: int(max(lo, min(hi, p[k]))) for k, (lo, hi) in self.PRESET_KEYS.items() if k in p}
+                if p.get("room_mode") in ACOUSTIC_ENVIRONMENTS:
+                    clean["room_mode"] = p["room_mode"]
+                if len(p.get("eq_gains", [])) == 10:
+                    clean["eq_gains"] = [max(-12, min(12, float(g))) for g in p["eq_gains"]]
+                self.presets[name] = clean
+                added += 1
+        except (OSError, ValueError, TypeError, AttributeError):
+            self.x_status.configure(text="That file is not a valid preset file.")
+            return
+        self._save_json(self.presets_file_path, self.presets)
+        self.preset_dropdown.configure(values=list(self.presets.keys()))
+        self.x_status.configure(text=f"Imported {added} new presets.")
+
+    def _import_correction(self):
+        path = filedialog.askopenfilename(filetypes=[("Equalizer APO text", "*.txt")])
+        if not path:
+            return
+        try:
+            with open(path, encoding="utf-8-sig", errors="ignore") as f:
+                raw = [ln.strip() for ln in f]
+        except OSError:
+            raw = []
+        keep = [ln for ln in raw if ln.startswith(("Filter", "GraphicEQ:"))
+                or (ln.startswith("Preamp:") and "-" in ln)]
+        if not any(ln.startswith(("Filter", "GraphicEQ:")) for ln in keep):
+            self.x_status.configure(text="No filters found in that file.")
+            return
+        self._set_correction(keep)
+
+    def _set_correction(self, lines):
+        self.x["correction"] = lines
+        self._save_json(self.x_path, self.x)
+        self.x_status.configure(text="Headphone correction on." if lines else "Headphone correction off.")
+        self._apply_apo_dsp()
+
+    # Global hotkeys (Win32, on their own thread)
+    def _start_hotkeys(self):
+        stop = threading.Event()
+        self._hot_stop = stop
+
+        def worker():
+            user32, msg = ctypes.windll.user32, wintypes.MSG()
+            ok = [user32.RegisterHotKey(None, i, 0x0001 | 0x0002, vk)
+                  for i, vk in enumerate((0x26, 0x28, 0x4D, 0x42, 0x46), 1)]
+            if not all(ok):
+                self._keys.append(0)
+            while not stop.is_set():
+                while user32.PeekMessageW(ctypes.byref(msg), None, 0x0312, 0x0312, 1):
+                    self._keys.append(msg.wParam)
+                time.sleep(0.05)
+            for i in range(1, 6):
+                user32.UnregisterHotKey(None, i)
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _toggle_hotkeys(self):
+        self.x["hotkeys"] = bool(self.hot_switch.get())
+        self._save_json(self.x_path, self.x)
+        if self.x["hotkeys"]:
+            self._start_hotkeys()
+        else:
+            self._hot_stop.set()
+
+    def _handle_key(self, key):
+        total = self.sys_vol if self.sys_vol < 100 else self.boost_vol
+        if key in (1, 2):
+            self.apply_volume_preset(max(0, min(300, total + (10 if key == 1 else -10))))
+        elif key == 3:
+            self.toggle_mute()
+        elif key == 4:
+            self.toggle_ab_bypass()
+        else:
+            self.x_status.configure(text="Some hotkeys are already used by another program.")
+
+    # Meter, EQ curve and hotkey polling
+    def _peak(self):
+        try:
+            if self._meter_dev is None or self._meter_name != self.current_device_name:
+                dev = AudioUtilities.GetSpeakers()
+                raw = getattr(dev, "_dev", dev).Activate(IAudioMeterInformation._iid_, CLSCTX_ALL, None)
+                self._meter_dev = cast(raw, POINTER(IAudioMeterInformation))
+                self._meter_name = self.current_device_name
+            return self._meter_dev.GetPeakValue()
+        except Exception:
+            self._meter_dev = None
+            return None
+
+    def _tick(self):
+        while self._keys:
+            self._handle_key(self._keys.pop(0))
+        peak, c = self._peak(), self.live
+        w = max(c.winfo_width(), 100)
+        c.delete("all")
+        if peak is None:
+            c.create_text(12, 13, text="Level unavailable", anchor="w", fill="#9a9fa3")
+        else:
+            if peak >= 0.99:
+                self._clip_until = time.time() + 1.5
+            db = 20 * math.log10(max(peak, 0.001))
+            c.create_rectangle(12, 9, w - 62, 17, width=0, fill="#34383b")
+            c.create_rectangle(12, 9, 12 + (w - 74) * (db + 60) / 60, 17, width=0, fill="#8fc0a9")
+            c.create_text(w - 10, 13, text="CLIP", anchor="e",
+                          fill="#ff5a3c" if time.time() < self._clip_until else "#4a4e52")
+        self._draw_curve()
+        self.after(60, self._tick)
+
+    def _curve_x(self, freq, w):
+        return 34 + (w - 46) * math.log(freq / 20) / math.log(1000)
+
+    def _draw_curve(self):
+        c = self.curve
+        w, h = c.winfo_width(), c.winfo_height()
+        state = (w, h, tuple(self.eq_gains[f] for f in self.eq_freqs))
+        if state == self._curve_state or w < 50:
+            return
+        self._curve_state = state
+        c.delete("all")
+        y = lambda db: h / 2 - db * (h / 2 - 8) / 18
+        for db in (-12, 0, 12):
+            c.create_line(34, y(db), w - 12, y(db), fill="#34383b")
+            c.create_text(28, y(db), text=f"{db:+d}", anchor="e", fill="#9a9fa3")
+        points = []
+        for i in range(121):
+            freq, total = 20 * 1000 ** (i / 120), 0.0
+            z = cmath.exp(-2j * math.pi * freq / 48000)
+            for f0 in self.eq_freqs:
+                amp = 10 ** (self.eq_gains[f0] / 40)
+                w0 = 2 * math.pi * f0 / 48000
+                al, co = math.sin(w0) / (2 * 1.41), math.cos(w0)
+                num = (1 + al * amp) - 2 * co * z + (1 - al * amp) * z * z
+                den = (1 + al / amp) - 2 * co * z + (1 - al / amp) * z * z
+                total += 20 * math.log10(abs(num / den))
+            points += [self._curve_x(freq, w), y(max(-18, min(18, total)))]
+        c.create_line(*points, fill="#e0a83c", width=2)
+        for f0 in self.eq_freqs:
+            px, py = self._curve_x(f0, w), y(self.eq_gains[f0])
+            c.create_oval(px - 4, py - 4, px + 4, py + 4, fill="#f1f2ef", width=0)
+
+    def _drag_curve(self, e):
+        w, h = self.curve.winfo_width(), self.curve.winfo_height()
+        f0 = min(self.eq_freqs, key=lambda f: abs(self._curve_x(f, w) - e.x))
+        gain = round(max(-12, min(12, (h / 2 - e.y) * 18 / (h / 2 - 8))) * 2) / 2
+        self.eq_sliders[f0].set(gain)
+        self.on_eq_band_change(f0, gain)
+
+
+class App138(App137):
+    """1.3.8: parametric EQ, headphone library, output picker, night mode, large response curve."""
+    AUTOEQ = "https://raw.githubusercontent.com/jaakkopasanen/AutoEq/master/results/"
+
+    def _build_ui(self):
+        super()._build_ui()
+        self.x.setdefault("night", False)
+        self.x.setdefault("para", [["PK", f, 0.0, 1.0] for f in (80, 250, 1000, 4000, 10000)])
+        self.geometry("960x840")
+
+        self.curve.destroy()
+        self.curve = ctk.CTkCanvas(self.gauge.master.master, height=240, bg="#111416", highlightthickness=0)
+        self.curve.pack(fill="both", expand=True, pady=10)
+        self.curve.bind("<Button-1>", self._drag_curve)
+        self.curve.bind("<B1-Motion>", self._drag_curve)
+        self._curve_state = None
+
+        self.tabview.configure(segmented_button_fg_color="#26292c", segmented_button_unselected_color="#4a4f54",
+                               segmented_button_selected_color="#0f7c8c", text_color="#ffffff")
+        tab = self.tabview.add("Studio")
+
+        def row():
+            f = ctk.CTkFrame(tab, fg_color="transparent")
+            f.pack(fill="x", padx=8, pady=4)
+            return f
+
+        def add(widget):
+            widget.pack(side="left", padx=3)
+            return widget
+
+        r = row()
+        add(ctk.CTkLabel(r, text="Output"))
+        try:
+            with warnings.catch_warnings():  # some devices have unreadable properties
+                warnings.filterwarnings("ignore", message="COMError attempting to get property")
+                self.devices = {d.FriendlyName: d.id for d in AudioUtilities.GetAllDevices()
+                                if d.FriendlyName and d.id.startswith("{0.0.0.") and "Active" in str(d.state)}
+        except Exception:
+            self.devices = {}
+        menu = add(ctk.CTkOptionMenu(r, values=list(self.devices) or ["No devices found"],
+                                     width=320, command=self._pick_device))
+        menu.set(self.current_device_name)
+
+        self.night_switch = ctk.CTkSwitch(row(), text="Night mode: less deep bass, clearer voices",
+                                          command=self._toggle_night)
+        self.night_switch.pack(side="left")
+        if self.x["night"]:
+            self.night_switch.select()
+
+        add(ctk.CTkLabel(row(), text="Parametric EQ: type, frequency (Hz), gain (dB), Q"))
+        self.para_rows = []
+        for kind, freq, gain, q in self.x["para"]:
+            r = row()
+            menu = add(ctk.CTkOptionMenu(r, values=["PK", "LSC", "HSC"], width=80))
+            menu.set(kind)
+            entries = []
+            for value in (freq, gain, q):
+                e = add(ctk.CTkEntry(r, width=90))
+                e.insert(0, f"{value:g}")
+                entries.append(e)
+            self.para_rows.append((menu, entries))
+        r = row()
+        add(ctk.CTkButton(r, text="Apply EQ", width=110, command=self._apply_para))
+        add(ctk.CTkButton(r, text="Reset", width=90, command=lambda: self._reset_para()))
+
+        add(ctk.CTkLabel(row(), text="Headphone library (AutoEq, needs internet)"))
+        r = row()
+        self.search = add(ctk.CTkEntry(r, width=300, placeholder_text="Headphone model"))
+        add(ctk.CTkButton(r, text="Search", width=90, command=self._search_headphones))
+        self.results = ctk.CTkOptionMenu(row(), values=["No results yet"], width=400, command=self._load_headphone)
+        self.results.pack(side="left")
+        self.studio_status = add(ctk.CTkLabel(row(), text="", wraplength=440))
+
+    def _pick_device(self, name):
+        try:
+            AudioUtilities.SetDefaultDevice(self.devices[name])
+            self.studio_status.configure(text="Output changed. Run Setup if this device has no processing.")
+        except Exception:
+            self.studio_status.configure(text="Could not switch here. Opening Windows sound settings.")
+            os.startfile("ms-settings:sound")
+
+    def _toggle_night(self):
+        self.x["night"] = bool(self.night_switch.get())
+        self._save_json(self.x_path, self.x)
+        self._apply_apo_dsp()
+
+    def _apply_para(self):
+        try:
+            bands = []
+            for menu, (f, g, q) in self.para_rows:
+                bands.append([menu.get(), max(20.0, min(20000.0, float(f.get()))),
+                              max(-12.0, min(12.0, float(g.get()))), max(0.1, min(10.0, float(q.get())))])
+        except ValueError:
+            self.studio_status.configure(text="Frequency, gain and Q must be numbers.")
+            return
+        self.x["para"] = bands
+        self._save_json(self.x_path, self.x)
+        self._curve_state = None
+        self._apply_apo_dsp()
+        self.studio_status.configure(text="Parametric EQ applied.")
+
+    def _reset_para(self):
+        for _, entries in self.para_rows:
+            entries[1].delete(0, "end")
+            entries[1].insert(0, "0")
+        self._apply_para()
+
+    def _apply_apo_dsp(self):
+        super()._apply_apo_dsp()
+        if self.is_bypassed or not os.path.isdir(self.apo_dir):
+            return
+        bands = [b for b in self.x.get("para", []) if b[2]]
+        lines = [f"Filter: ON {t} Fc {f:g} Hz Gain {g:g} dB Q {q:g}" for t, f, g, q in bands]
+        if self.x.get("night"):
+            lines += ["Filter: ON LSC Fc 120 Hz Gain -8 dB Q 0.7", "Filter: ON PK Fc 2500 Hz Gain 3 dB Q 0.9"]
+        if not lines:
+            return
+        boost = max([0.0] + [b[2] for b in bands])
+        if boost:
+            lines.insert(0, f"Preamp: {-boost:g} dB")
+        try:
+            with open(self.apo_config_path, "a", encoding="ascii", errors="ignore") as f:
+                f.write("\n".join(["Channel: all"] + lines) + "\n")
+            self._trigger_apo_reload()
+        except OSError as e:
+            self.studio_status.configure(text=f"Could not write to Equalizer APO: {e}")
+
+    def _fetch(self, url, done):
+        self.studio_status.configure(text="Downloading...")
+
+        def worker():
+            try:
+                with urllib.request.urlopen(url, timeout=15) as r:
+                    text = r.read().decode("utf-8", "ignore")
+            except Exception:
+                text = None
+            self._downloads.append((done, text))
+
+        self._downloads = getattr(self, "_downloads", [])
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _search_headphones(self):
+        term = self.search.get().strip().lower()
+        if len(term) < 2:
+            return
+
+        def done(text):
+            found = re.findall(r"^- \[(.+?)\]\(\./(.+?)\)(?: by (.+))?$", text, re.M)
+            self.matches = {f"{n} ({src.strip()})": (n, p) for n, p, src in found if term in n.lower()}
+            names = list(self.matches)[:40]
+            self.results.configure(values=names or ["No matches"])
+            self.results.set("Choose a model" if names else "No matches")
+            self.studio_status.configure(text=f"{len(self.matches)} matches.")
+
+        self._fetch(self.AUTOEQ + "INDEX.md", done)
+
+    def _load_headphone(self, label):
+        if label not in getattr(self, "matches", {}):
+            return
+        name, path = self.matches[label]
+
+        def done(text):
+            keep = [ln.strip() for ln in text.splitlines()
+                    if ln.startswith("Filter") or (ln.startswith("Preamp:") and "-" in ln)]
+            if not keep:
+                self.studio_status.configure(text="No filters in that profile.")
+                return
+            self._set_correction(keep)
+            self.studio_status.configure(text=f"Correction on: {name}. Remove it from the Tools tab.")
+
+        self._fetch(f"{self.AUTOEQ}{path}/{urllib.parse.quote(name)}%20ParametricEQ.txt", done)
+
+    def _tick(self):
+        while getattr(self, "_downloads", []):
+            done, text = self._downloads.pop(0)
+            if text is None:
+                self.studio_status.configure(text="Download failed. Check your connection.")
+            else:
+                done(text)
+        super()._tick()
+
+    def _response(self, kind, f0, gain, q, z):
+        a = 10 ** (gain / 40)
+        w = 2 * math.pi * f0 / 48000
+        c, al = math.cos(w), math.sin(w) / (2 * q)
+        if kind == "PK":
+            b = (1 + al * a, -2 * c, 1 - al * a)
+            d = (1 + al / a, -2 * c, 1 - al / a)
+        else:
+            s = 1 if kind == "LSC" else -1
+            r, p, m = 2 * math.sqrt(a) * al, a + 1, a - 1
+            b = (a * (p - s * m * c + r), s * 2 * a * (m - s * p * c), a * (p - s * m * c - r))
+            d = (p + s * m * c + r, -s * 2 * (m + s * p * c), p + s * m * c - r)
+        return 20 * math.log10(abs((b[0] + b[1] * z + b[2] * z * z) / (d[0] + d[1] * z + d[2] * z * z)))
+
+    def _draw_curve(self):
+        c = self.curve
+        w, h = c.winfo_width(), c.winfo_height()
+        bands = [("PK", f, self.eq_gains[f], 1.41) for f in self.eq_freqs] + [tuple(b) for b in self.x.get("para", [])]
+        if (w, h, bands) == self._curve_state or w < 50:
+            return
+        self._curve_state = (w, h, bands)
+        c.delete("all")
+        y = lambda db: h / 2 - db * (h / 2 - 16) / 18
+        for db in (-12, -6, 0, 6, 12):
+            c.create_line(34, y(db), w - 12, y(db), fill="#262c30")
+            c.create_text(28, y(db), text=f"{db:+d}", anchor="e", fill="#7d868c")
+        for freq, text in ((50, "50"), (200, "200"), (1000, "1k"), (5000, "5k"), (15000, "15k")):
+            x = self._curve_x(freq, w)
+            c.create_line(x, 8, x, h - 18, fill="#262c30")
+            c.create_text(x, h - 9, text=text, fill="#7d868c")
+        points = []
+        for i in range(121):
+            z = cmath.exp(-2j * math.pi * 20 * 1000 ** (i / 120) / 48000)
+            total = sum(self._response(*band, z) for band in bands)
+            points += [self._curve_x(20 * 1000 ** (i / 120), w), y(max(-18, min(18, total)))]
+        c.create_polygon(points[0], y(0), *points, points[-2], y(0), fill="#103a40", outline="")
+        c.create_line(*points, fill="#0f7c8c", width=6)
+        c.create_line(*points, fill="#5ff0ff", width=2)
+        for f0 in self.eq_freqs:
+            px, py = self._curve_x(f0, w), y(self.eq_gains[f0])
+            c.create_oval(px - 5, py - 5, px + 5, py + 5, fill="#111416", outline="#5ff0ff", width=2)
+
+    def _drag_curve(self, e):
+        w, h = self.curve.winfo_width(), self.curve.winfo_height()
+        f0 = min(self.eq_freqs, key=lambda f: abs(self._curve_x(f, w) - e.x))
+        gain = round(max(-12, min(12, (h / 2 - e.y) * 18 / (h / 2 - 16))) * 2) / 2
+        self.eq_sliders[f0].set(gain)
+        self.on_eq_band_change(f0, gain)
+
+
+class App139(App138):
+    """1.3.9: Footsteps mode, and a full return to pre-launch sound settings on exit."""
+    footsteps_on = False
+    FOOT_EQ = [-8, -7, -5, -3, 0, 2, 5, 7, 6, 3]
+
+    def __init__(self, *args, **kwargs):
+        self._seen, self._original_device, self._switched = {}, None, False
+        self._before_foot = None
+        super().__init__(*args, **kwargs)
+
+    def _init_audio_endpoint(self):
+        volume, name, status = super()._init_audio_endpoint()
+        if volume and name not in self._seen:
+            try:
+                self._seen[name] = (volume, volume.GetMasterVolumeLevelScalar(), volume.GetMute())
+            except Exception:
+                pass
+        return volume, name, status
+
+    def _build_ui(self):
+        # Recover original volumes if the last session was killed before it could clean up
+        self.session_path = os.path.join(self.base_dir, "session.json")
+        old = self._load_json(self.session_path, {})
+        if old.get("device") == self.current_device_name:
+            self.initial_sys_vol, self.initial_mute_state = old["volume"], old["mute"]
+            if self.current_device_name in self._seen:
+                vol = self._seen[self.current_device_name][0]
+                self._seen[self.current_device_name] = (vol, old["volume"] / 100, old["mute"])
+        self._save_json(self.session_path, {"device": self.current_device_name,
+                        "volume": self.initial_sys_vol, "mute": self.initial_mute_state})
+        entry = self.__dict__.get("device_defaults", {})
+        for name in [n for n, e in entry.items() if e.get("preset_name") == "FPS Footsteps"]:
+            del entry[name]
+        super()._build_ui()
+        self.foot_btn = ctk.CTkButton(self.ab_btn.master, text="Footsteps: off", width=130, height=28,
+                                      fg_color="#33373b", command=lambda: self.set_footsteps(not self.footsteps_on))
+        self.foot_btn.pack(side="right", padx=8)
+        tab = self.tabview.tab("Studio")
+        self.x.setdefault("foot", 100)
+        self.foot_label = ctk.CTkLabel(tab, text=f"Footsteps strength: {self.x['foot']}%  (Ctrl+Alt+F)")
+        self.foot_label.pack(anchor="w", padx=12)
+        fader = Fader(tab, 50, 150, command=self._set_strength)
+        fader.pack(fill="x", padx=12)
+        fader.set(self.x["foot"])
+
+    def _footstep_settings(self):
+        k = self.x["foot"] / 100
+        return {"boost_vol": self.boost_vol, "bass_boost": 0, "stereo_width": 120, "crossfeed": 0,
+                "distance": 0, "elevation": 0, "center_focus": 0, "room_mode": "None", "room_intensity": 100,
+                "eq_gains": [max(-12, min(12, round(g * k * 2) / 2)) for g in self.FOOT_EQ]}
+
+    def set_footsteps(self, on):
+        if on == self.footsteps_on:
+            return
+        if on:
+            self._before_foot = (self.current_preset_name, self._capture_current_settings())
+            self.footsteps_on = True
+            self._apply_settings_dict(self._footstep_settings(), "FPS Footsteps")
+        else:
+            name, settings = self._before_foot
+            settings["boost_vol"] = self.boost_vol
+            self._apply_settings_dict(settings, name)
+            self.footsteps_on = False
+            self.preset_dropdown.set(name)
+        self._apply_apo_dsp()
+        self.foot_btn.configure(text=f"Footsteps: {'on' if on else 'off'}",
+                                fg_color="#0f7c8c" if on else "#33373b")
+
+    def _set_strength(self, value):
+        self.x["foot"] = int(value)
+        self.foot_label.configure(text=f"Footsteps strength: {int(value)}%  (Ctrl+Alt+F)")
+        self._save_json(self.x_path, self.x)
+        if self.footsteps_on:
+            self._apply_settings_dict(self._footstep_settings(), "FPS Footsteps")
+
+    def on_select_preset(self, preset_name, save_to_device=True):
+        if preset_name == "FPS Footsteps":
+            self.set_footsteps(True)
+            return
+        if self.footsteps_on:
+            self.footsteps_on = False
+            self.foot_btn.configure(text="Footsteps: off", fg_color="#33373b")
+        super().on_select_preset(preset_name, save_to_device)
+
+    def _load_default_for_device(self, dev_name):
+        if self.footsteps_on:  # a device change ends Footsteps before loading its profile
+            self.set_footsteps(False)
+        super()._load_default_for_device(dev_name)
+
+    def _save_device_default_state(self):
+        if not self.footsteps_on:  # never remember Footsteps between launches
+            super()._save_device_default_state()
+
+    def _handle_key(self, key):
+        if key == 5:
+            self.set_footsteps(not self.footsteps_on)
+        else:
+            super()._handle_key(key)
+
+    def _pick_device(self, name):
+        if not self._switched:
+            try:
+                self._original_device = AudioUtilities.GetSpeakers().id
+            except Exception:
+                self._original_device = None
+            self._switched = True
+        super()._pick_device(name)
+
+    def _restore_baseline_audio_on_exit(self):
+        if self._cleaned_up_on_exit:
+            return
+        self.footsteps_on = False
+        super()._restore_baseline_audio_on_exit()
+        for volume, level, mute in self._seen.values():
+            try:
+                volume.SetMasterVolumeLevelScalar(max(0.0, min(1.0, level)), None)
+                volume.SetMute(int(mute), None)
+            except Exception:
+                pass
+        if self._original_device:
+            try:
+                AudioUtilities.SetDefaultDevice(self._original_device)
+            except Exception:
+                pass
+        try:
+            os.remove(self.session_path)
+        except OSError:
+            pass
+
+
+class App140(App139):
+    """1.4.0: Footsteps is a light layer over your own sound, not a replacement for it."""
+    # type, frequency (Hz), gain (dB) at 100%, Q
+    FOOT_BANDS = (("LSC", 80, -3.0, 0.7), ("PK", 220, 2.0, 1.4), ("PK", 2800, 4.0, 1.4), ("PK", 5500, 2.5, 1.8))
+
+    def set_footsteps(self, on):
+        if on == self.footsteps_on:
+            return
+        self.footsteps_on = on
+        self.foot_btn.configure(text=f"Footsteps: {'on' if on else 'off'}",
+                                fg_color="#0f7c8c" if on else "#33373b")
+        self._apply_apo_dsp()
+
+    def _set_strength(self, value):
+        self.x["foot"] = int(value)
+        self.foot_label.configure(text=f"Footsteps strength: {int(value)}%  (Ctrl+Alt+F)")
+        self._save_json(self.x_path, self.x)
+        if self.footsteps_on:
+            self._schedule_apo_dsp()
+
+    def _save_device_default_state(self):
+        App138._save_device_default_state(self)  # your own settings are untouched by Footsteps
+
+    def _apply_apo_dsp(self):
+        super()._apply_apo_dsp()
+        if not self.footsteps_on or self.is_bypassed or not os.path.isdir(self.apo_dir):
+            return
+        k = self.x["foot"] / 100
+        lines = ["Channel: all", f"Preamp: {-2.5 * k:.1f} dB"]  # a little headroom for the boosts
+        lines += [f"Filter: ON {t} Fc {f} Hz Gain {g * k:.1f} dB Q {q}" for t, f, g, q in self.FOOT_BANDS]
+        try:
+            with open(self.apo_config_path, "a", encoding="ascii") as f:
+                f.write("\n".join(lines) + "\n")
+            self._trigger_apo_reload()
+        except OSError as e:
+            self.studio_status.configure(text=f"Could not write to Equalizer APO: {e}")
+
+
+class App141(App140):
+    """1.4.1: live spectrum bars driven by what is playing."""
+    BARS = 32
+
+    def _build_ui(self):
+        super()._build_ui()
+        self.spec = ctk.CTkCanvas(self.curve.master, height=130, bg="#111416", highlightthickness=0)
+        self.spec.pack(fill="x", pady=(10, 0), before=self.curve)
+        self._levels, self._shown, self._peaks = [0.0] * self.BARS, [0.0] * self.BARS, [0.0] * self.BARS
+        self._spec_error = None
+        threading.Thread(target=self._capture, daemon=True).start()
+        self.after(500, self._animate)
+
+    def _capture(self):
+        try:
+            comtypes.CoInitialize()
+            import numpy as np
+            import soundcard as sc
+        except Exception:
+            self._spec_error = "Spectrum needs: pip install --upgrade soundcard numpy"
+            return
+        rate, size = 48000, 2048
+        window = np.hanning(size)
+        edges = np.geomspace(40, 16000, self.BARS + 1) * size / rate
+        ring = np.zeros(size)
+        while True:
+            try:
+                device = self.current_device_name
+                speaker = sc.default_speaker()
+                mic = sc.get_microphone(speaker.id, include_loopback=True)
+                with mic.recorder(samplerate=rate, blocksize=1024) as recorder:
+                    while device == self.current_device_name:
+                        chunk = recorder.record(numframes=1024).mean(axis=1)
+                        ring = np.concatenate((ring[len(chunk):], chunk))[-size:]
+                        power = np.abs(np.fft.rfft(ring * window)) / (size / 4)
+                        levels = []
+                        for lo, hi in zip(edges[:-1], edges[1:]):
+                            a = int(lo)
+                            peak = power[a:max(a + 1, int(hi))].max()
+                            levels.append(float(np.clip((20 * np.log10(peak + 1e-9) + 66) / 60, 0, 1)))
+                        self._levels, self._spec_error = levels, None
+            except Exception as e:
+                self._spec_error = f"Spectrum unavailable: {e}"[:70]
+                time.sleep(2)
+
+    def _animate(self):
+        delay = 250
+        if self.winfo_viewable():  # do not draw while hidden in the tray
+            delay = 33
+            c = self.spec
+            w, h = c.winfo_width(), c.winfo_height()
+            c.delete("all")
+            if self._spec_error:
+                c.create_text(w / 2, h / 2, text=self._spec_error, fill="#9a9fa3", width=w - 20)
+            else:
+                step = (w - 16) / self.BARS
+                for i, level in enumerate(self._levels):
+                    self._shown[i] = max(level, self._shown[i] - 0.05)  # fast rise, smooth fall
+                    self._peaks[i] = max(self._shown[i], self._peaks[i] - 0.012)
+                    x = 8 + i * step
+                    for seg in range(int(self._shown[i] * 18)):
+                        y = h - 8 - seg * (h - 16) / 18
+                        color = "#ff5a3c" if seg > 15 else "#e0a83c" if seg > 11 else "#3fd8e8"
+                        c.create_rectangle(x, y - (h - 16) / 18 + 2, x + step - 3, y, fill=color, width=0)
+                    top = h - 8 - self._peaks[i] * (h - 16)
+                    c.create_rectangle(x, top - 2, x + step - 3, top, fill="#f1f2ef", width=0)
+        self.after(delay, self._animate)
+
+
+class App142(App141):
+    """1.4.2: double-click or right-click resets a control; one button resets all."""
+    SLIDERS = (("boost_slider", "boost_vol", 100), ("bass_slider", "bass_boost", 0),
+               ("width_slider", "stereo_width", 100), ("crossfeed_slider", "crossfeed", 0),
+               ("distance_slider", "distance", 0), ("elevation_slider", "elevation", 0),
+               ("center_slider", "center_focus", 0), ("env_intensity_slider", "room_intensity", 100))
+
+    def _build_ui(self):
+        super()._build_ui()
+        for attr, key, fallback in self.SLIDERS:
+            self._bind_reset(getattr(self, attr), lambda k=key, d=fallback: self._start_values().get(k, d))
+        for i, freq in enumerate(self.eq_freqs):
+            self._bind_reset(self.eq_sliders[freq], lambda i=i: self._start_values().get("eq_gains", [0] * 10)[i])
+        # Tools and Studio faders, told apart by their ranges
+        defaults = {(100, 300): 200, (-100, 100): 0, (50, 150): 100}
+        for name in ("Tools", "Studio"):
+            for w in self.tabview.tab(name).winfo_children():
+                if isinstance(w, Fader):
+                    self._bind_reset(w, lambda v=defaults[(w.lo, w.hi)]: v)
+        for event in ("<Double-Button-1>", "<Button-3>"):
+            self.curve.bind(event, self._reset_point)
+        ctk.CTkButton(self.ab_btn.master, text="Reset to preset", width=130, height=28,
+                      fg_color="#33373b", command=self._reset_all).pack(side="right", padx=(0, 0))
+
+    def _start_values(self):
+        return self.presets.get(self.current_preset_name, {})
+
+    def _bind_reset(self, fader, value):
+        for event in ("<Double-Button-1>", "<Button-3>"):
+            fader.bind(event, lambda _e: fader._user(value()))
+
+    def _reset_point(self, e):
+        w = self.curve.winfo_width()
+        i = min(range(10), key=lambda i: abs(self._curve_x(self.eq_freqs[i], w) - e.x))
+        freq = self.eq_freqs[i]
+        gain = self._start_values().get("eq_gains", [0] * 10)[i]
+        self.eq_sliders[freq].set(gain)
+        self.on_eq_band_change(freq, gain)
+
+    def _reset_all(self):
+        start = self._start_values()
+        if not start:
+            self.status_label.configure(text="No saved preset to return to. Pick one from the list.")
+            return
+        self._apply_settings_dict(dict(start), self.current_preset_name)
+        self._apply_apo_dsp()
+
+
 if __name__ == "__main__":
     mutex_handle = acquire_single_instance_mutex()
     if mutex_handle is None:
@@ -2087,5 +2938,5 @@ if __name__ == "__main__":
         sys.exit(0)
 
     start_minimized = "--minimized" in sys.argv
-    app = VolumeBoosterProApp(start_minimized=start_minimized)
+    app = App142(start_minimized=start_minimized)
     app.mainloop()

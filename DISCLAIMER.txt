@@ -1,0 +1,13 @@
+HEARING & HARDWARE SAFETY WARNING
+
+Volume Booster Pro can amplify system audio up to 300% (+26 dB preamp)
+and apply heavy low-frequency boosts. Prolonged exposure to high sound
+pressure levels can cause permanent hearing damage or tinnitus, and
+extreme gain may damage headphones, speakers, or audio amplifiers.
+
+Use at your own risk. Keep the built-in 200% Maximum Boost Safety Cap
+enabled unless you specifically confirm higher gain, start at low volume,
+and keep Smart Anti-Clipping Headroom Protection enabled.
+
+This software is provided "AS IS", without warranty of any kind, under
+the MIT License.
