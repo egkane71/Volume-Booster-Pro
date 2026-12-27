@@ -32,7 +32,7 @@
 ## Installation & Setup
 
 ### Option A: Windows Installer (Recommended)
-1. Download **`VolumeBoosterPro_Setup_v1.3.4.exe`** from the [**Releases**](../../releases) page.
+1. Download **`VolumeBoosterPro_Setup_v1.3.8.exe`** from the [**Releases**](../../releases) page.
 2. Run the installer—it automatically upgrades prior versions, installs **Equalizer APO** via `winget` if not already present, and links `apo_live.txt`.
 3. Click **`⚙ APO`** inside the app's top header bar to open Equalizer APO's **Device Selector**, ensure your active Speakers/Headphones are checked, and reboot (or restart Windows Audio) once if newly enabled.
 
