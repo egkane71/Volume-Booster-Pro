@@ -38,10 +38,11 @@ except ImportError:
     HAS_WINRT = False
 
 
-APP_VERSION = "1.3.7"
+APP_VERSION = "1.3.8" #12/27/26
 APP_TITLE = "Volume Booster Pro"
 MUTEX_NAME = "Global\\VolumeBoosterPro_SingleInstance_Mutex"
 WINDOW_FIND_TITLE = "Volume Booster Pro"
+EQ_Q_FACTOR = 2.0
 
 
 ctk.set_appearance_mode("light")
@@ -1983,7 +1984,7 @@ class VolumeBoosterProApp(ctk.CTk):
 
             for freq, gain in self.eq_gains.items():
                 if gain != 0.0:
-                    lines.append(f"Filter: ON PK Fc {freq} Hz Gain {gain} dB Q 1.41")
+                    lines.append(f"Filter: ON PK Fc {freq} Hz Gain {gain} dB Q {EQ_Q_FACTOR:.2f}")
 
             with open(self.apo_config_path, "w", encoding="ascii") as f:
                 f.write("\n".join(lines) + "\n")
@@ -2115,7 +2116,6 @@ class VolumeBoosterProApp(ctk.CTk):
             self.track_artist_label.configure(
                 text="Play music or video to see info"
             )
-
 
 class App137(VolumeBoosterProApp):
     """1.3.7: safety cap, output meter, hotkeys, startup, import/export, balance, EQ curve."""
@@ -2397,7 +2397,7 @@ class App137(VolumeBoosterProApp):
             for f0 in self.eq_freqs:
                 amp = 10 ** (self.eq_gains[f0] / 40)
                 w0 = 2 * math.pi * f0 / 48000
-                al, co = math.sin(w0) / (2 * 1.41), math.cos(w0)
+                al, co = math.sin(w0) / (2 * EQ_Q_FACTOR), math.cos(w0)
                 num = (1 + al * amp) - 2 * co * z + (1 - al * amp) * z * z
                 den = (1 + al / amp) - 2 * co * z + (1 - al / amp) * z * z
                 total += 20 * math.log10(abs(num / den))
@@ -2613,7 +2613,7 @@ class App138(App137):
     def _draw_curve(self):
         c = self.curve
         w, h = c.winfo_width(), c.winfo_height()
-        bands = [("PK", f, self.eq_gains[f], 1.41) for f in self.eq_freqs] + [tuple(b) for b in self.x.get("para", [])]
+        bands = [("PK", f, self.eq_gains[f], EQ_Q_FACTOR) for f in self.eq_freqs] + [tuple(b) for b in self.x.get("para", [])]
         if (w, h, bands) == self._curve_state or w < 50:
             return
         self._curve_state = (w, h, bands)
@@ -2931,6 +2931,203 @@ class App142(App141):
         self._apply_apo_dsp()
 
 
+class App143(App142):
+    """1.4.3: one gain stage for the whole chain, plus live Bass/Night/Footsteps curve."""
+    LIMITER = r"C:\Program Files\EqualizerAPO\VSTPlugins\LoudMax64.dll"
+    LIMITER_DRIVE_DB = 6.0  # EQ overshoot the limiter may absorb; lower = cleaner but quieter
+
+    def _apply_apo_dsp(self):
+        if not os.path.isdir(self.apo_dir):
+            return
+        # Let every older layer write to a scratch file, then publish one finished config.
+        live = self.apo_config_path
+        staging = os.path.join(self.base_dir, "apo_staging.txt")
+        try:
+            if os.path.exists(staging):
+                os.remove(staging)
+            self.apo_config_path = staging
+            try:
+                super()._apply_apo_dsp()
+            finally:
+                self.apo_config_path = live
+            with open(staging, encoding="ascii", errors="ignore") as f:
+                lines = f.read().splitlines()
+            note = None
+            if self.anti_clip_enabled and not self.is_bypassed:
+                lines, note = self._protect(lines)
+            with open(live, "w", encoding="ascii", errors="ignore") as f:
+                f.write("\n".join(lines) + "\n")
+            self._trigger_apo_reload()
+            if note:
+                self.status_label.configure(text=note, text_color="#2f6690")
+        except OSError as e:
+            self.status_label.configure(text=f"Could not write DSP config: {e}"[:70], text_color="#945d00")
+
+    def _protect(self, lines):
+        """Replaces all global preamps with a single one based on the whole chain's peak."""
+        peak_db = self._chain_peak_db(lines)
+        boost_db = 26.0 * (max(0.0, (self.boost_vol - 100) / 200.0) ** 0.85)
+        limiter = os.path.exists(self.LIMITER)
+        if limiter:
+            preamp = boost_db - max(0.0, peak_db - self.LIMITER_DRIVE_DB)
+        else:  # no limiter: boost may only use headroom that really exists
+            preamp = min(boost_db, -(peak_db + 0.5) if peak_db > 0.01 else -peak_db)
+
+        kept, channel = [], "all"
+        for line in lines:
+            if line.startswith("Channel:"):
+                channel = line.split(":", 1)[1].strip()
+            if line.startswith("Preamp:") and channel == "all":
+                continue
+            kept.append(line)
+        out = ["Channel: all", f"Preamp: {preamp:.2f} dB"] + kept
+        if limiter:  # must be last; the -1 dB after it leaves a safety margin
+            out += ["Channel: all", f'VSTPlugin: Library "{self.LIMITER}"', "Preamp: -1.0 dB"]
+            return out, f"Protected by limiter (preamp {preamp:+.1f} dB)"
+        return out, f"No limiter: preamp {preamp:+.1f} dB, boost limited"
+
+    def _chain_peak_db(self, lines):
+        """Worst-case sine level at either output, following mixes, delays and filters."""
+        freqs = [20 * 1000 ** (i / 599) for i in range(600)]
+        freqs += [float(m) for line in lines for m in re.findall(r"Fc ([\d.]+)", line)]
+        peak = 1e-9
+        for freq in freqs:
+            z = cmath.exp(-2j * math.pi * freq / 48000)
+            rows = [[1 + 0j, 0j], [0j, 1 + 0j]]  # L and R outputs in terms of L and R inputs
+            targets, channel = (0, 1), "all"
+            for line in lines:
+                key, _, value = line.partition(":")
+                gain = 1
+                if key == "Channel":
+                    channel = value.strip()
+                    targets = {"L": (0,), "R": (1,)}.get(channel, (0, 1))
+                    continue
+                if key == "Copy":
+                    new = [list(rows[0]), list(rows[1])]
+                    for out, expr in re.findall(r"([LR])=(\S+)", value):
+                        terms = re.findall(r"(-?[\d.]+)\*([LR])", expr)
+                        new["LR".index(out)] = [
+                            sum(float(c) * rows["LR".index(s)][n] for c, s in terms) for n in (0, 1)]
+                    rows = new
+                    continue
+                if key == "Delay":
+                    gain = cmath.exp(-2j * math.pi * freq * float(value.split()[0]) / 1000)
+                elif key == "Preamp" and channel != "all":
+                    gain = 10 ** (float(value.split()[0]) / 20)
+                elif key.startswith("Filter"):
+                    gain = self._filter_gain(value, z)
+                elif key == "GraphicEQ":
+                    gain = self._graphic_gain(value, freq)
+                else:
+                    continue
+                for r in targets:
+                    rows[r] = [v * gain for v in rows[r]]
+            peak = max(peak, *(abs(a) + abs(b) for a, b in rows))
+        return 20 * math.log10(peak)
+
+    @staticmethod
+    def _filter_gain(text, z):
+        def number(pattern, default):
+            found = re.search(pattern, text)
+            return float(found.group(1)) if found else default
+
+        words = text.split()
+        if not words or words[0] != "ON":
+            return 1
+        kind, f0 = words[1], number(r"Fc\s+([\d.]+)", 1000.0)
+        gain, q = number(r"Gain\s+(-?[\d.]+)", 0.0), number(r"Q\s+([\d.]+)", 0.707)
+        a = 10 ** (gain / 40)
+        w = 2 * math.pi * min(f0, 23000) / 48000
+        c, al = math.cos(w), math.sin(w) / (2 * q)
+        if kind in ("PK", "PEQ"):
+            b, d = (1 + al * a, -2 * c, 1 - al * a), (1 + al / a, -2 * c, 1 - al / a)
+        elif kind in ("LP", "LPQ", "HP", "HPQ"):
+            s = 1 if kind.startswith("LP") else -1
+            b, d = ((1 - s * c) / 2, s * (1 - s * c), (1 - s * c) / 2), (1 + al, -2 * c, 1 - al)
+        elif kind in ("LS", "LSC", "HS", "HSC"):
+            s = 1 if kind.startswith("LS") else -1
+            r, p, m = 2 * math.sqrt(a) * al, a + 1, a - 1
+            b = (a * (p - s * m * c + r), s * 2 * a * (m - s * p * c), a * (p - s * m * c - r))
+            d = (p + s * m * c + r, -s * 2 * (m + s * p * c), p + s * m * c - r)
+        else:  # unknown type: assume the worst
+            return 10 ** (max(gain, 0.0) / 20)
+        return (b[0] + b[1] * z + b[2] * z * z) / (d[0] + d[1] * z + d[2] * z * z)
+
+    @staticmethod
+    def _graphic_gain(text, freq):
+        pts = [tuple(map(float, p.split())) for p in text.split(";") if len(p.split()) == 2]
+        if not pts:
+            return 1
+        db = pts[0][1] if freq <= pts[0][0] else pts[-1][1]
+        for (f1, g1), (f2, g2) in zip(pts, pts[1:]):
+            if f1 < freq <= f2:
+                db = g1 + (g2 - g1) * math.log(freq / f1) / math.log(f2 / f1)
+        return 10 ** (db / 20)
+
+    def on_bass_change(self, value):
+        super().on_bass_change(value)
+        self._curve_state = None
+        if hasattr(self, "curve"):
+            self._draw_curve()
+
+    def _draw_curve(self):
+        c = self.curve
+        w, h = c.winfo_width(), c.winfo_height()
+
+        q_10band = globals().get("EQ_Q_FACTOR", 1.41)
+        bands = [("PK", f, self.eq_gains[f], q_10band) for f in self.eq_freqs] + [
+            tuple(b) for b in self.x.get("para", [])
+        ]
+
+        if self.bass_boost > 0:
+            bass_ratio = self.bass_boost / 100.0
+            bands += [
+                ("LSC", 90, 14.0 * bass_ratio, 0.70),
+                ("PK", 55, 5.5 * bass_ratio, 1.10),
+                ("PK", 115, 3.5 * bass_ratio, 1.00),
+            ]
+
+        night_on = bool(self.x.get("night"))
+        if night_on:
+            bands += [
+                ("LSC", 120, -8.0, 0.7),
+                ("PK", 2500, 3.0, 0.9),
+            ]
+
+        foot_on = bool(getattr(self, "footsteps_on", False))
+        foot_strength = self.x.get("foot", 100) if foot_on else 0
+        if foot_on and hasattr(self, "FOOT_BANDS"):
+            k = foot_strength / 100.0
+            bands += [(t, f, g * k, q) for t, f, g, q in self.FOOT_BANDS]
+
+        state = (w, h, tuple(bands), self.bass_boost, night_on, foot_on, foot_strength)
+        if state == self._curve_state or w < 50:
+            return
+        self._curve_state = state
+
+        c.delete("all")
+        y = lambda db: h / 2 - db * (h / 2 - 16) / 18
+        for db in (-12, -6, 0, 6, 12):
+            c.create_line(34, y(db), w - 12, y(db), fill="#262c30")
+            c.create_text(28, y(db), text=f"{db:+d}", anchor="e", fill="#7d868c")
+        for freq, text in ((50, "50"), (200, "200"), (1000, "1k"), (5000, "5k"), (15000, "15k")):
+            x = self._curve_x(freq, w)
+            c.create_line(x, 8, x, h - 18, fill="#262c30")
+            c.create_text(x, h - 9, text=text, fill="#7d868c")
+
+        points = []
+        for i in range(121):
+            z = cmath.exp(-2j * math.pi * 20 * 1000 ** (i / 120) / 48000)
+            total = sum(self._response(*band, z) for band in bands)
+            points += [self._curve_x(20 * 1000 ** (i / 120), w), y(max(-18, min(18, total)))]
+        c.create_polygon(points[0], y(0), *points, points[-2], y(0), fill="#103a40", outline="")
+        c.create_line(*points, fill="#0f7c8c", width=6)
+        c.create_line(*points, fill="#5ff0ff", width=2)
+        for f0 in self.eq_freqs:
+            px, py = self._curve_x(f0, w), y(self.eq_gains[f0])
+            c.create_oval(px - 5, py - 5, px + 5, py + 5, fill="#111416", outline="#5ff0ff", width=2)
+
+
 if __name__ == "__main__":
     mutex_handle = acquire_single_instance_mutex()
     if mutex_handle is None:
@@ -2938,5 +3135,6 @@ if __name__ == "__main__":
         sys.exit(0)
 
     start_minimized = "--minimized" in sys.argv
-    app = App142(start_minimized=start_minimized)
+    app = App143(start_minimized=start_minimized)
     app.mainloop()
+

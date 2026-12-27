@@ -1,0 +1,48 @@
+THIRD-PARTY SOFTWARE NOTICES AND CREDITS
+Volume Booster Pro v1.3.8
+========================================================================
+
+Volume Booster Pro relies on the following third-party audio software
+and components to provide system-wide equalization, spatial processing,
+and peak limiting. All third-party software remains the property of its
+respective authors and copyright holders.
+
+------------------------------------------------------------------------
+1. Equalizer APO
+------------------------------------------------------------------------
+Author:      Jonas Thedering
+Project URL: https://sourceforge.net/projects/equalizerapo/
+License:     GNU General Public License v2.0 (GPLv2)
+
+Description:
+Equalizer APO is a system-wide parametric/graphic equalizer for Windows.
+Volume Booster Pro writes real-time filter, preamp, bass boost, and
+spatial configuration commands to Equalizer APO's watched configuration
+directory to apply live audio processing.
+
+Notice:
+If redistributed in installer form, Equalizer APO is provided under the
+terms of the GNU General Public License v2.0. You may obtain the
+complete source code and license text from the official project page
+linked above.
+
+------------------------------------------------------------------------
+2. LoudMax (LoudMax64.dll)
+------------------------------------------------------------------------
+Author:      Thomas Mundt
+Project URL: https://loudmax.blogspot.com/
+License:     Freeware (Proprietary — Thomas Mundt)
+
+Description:
+LoudMax is a look-ahead brickwall peak limiter VST plugin. Volume
+Booster Pro places LoudMax64.dll at the end of the Equalizer APO signal
+chain to absorb transient spikes and prevent digital clipping when
+boost and EQ levels exceed 0 dBFS.
+
+------------------------------------------------------------------------
+Disclaimer
+------------------------------------------------------------------------
+Equalizer APO and LoudMax are trademarks/projects of their respective
+creators. Volume Booster Pro is an independent project by E.G.Kane
+(2026) and is not officially affiliated with or endorsed by Jonas
+Thedering or Thomas Mundt.
